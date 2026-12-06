@@ -1596,7 +1596,10 @@ hidpp20_adjustable_dpi_get_dpi_list(struct hidpp20_device *device,
 			uint16_t end = get_unaligned_be_u16(&msg.msg.parameters[i + 2]);
 			int count = (end - start) / step;
 
-			assert(axis->num_dpi_ranges < HIDPP20_DPI_RANGES_MAX);
+			if (axis->num_dpi_ranges >= HIDPP20_DPI_RANGES_MAX) {
+				hidpp_log_error(&device->base, "DPI list has too many entries\n");
+				return -EINVAL;
+			}
 			range = &axis->dpi_ranges[axis->num_dpi_ranges++];
 			range->start = start + step;
 			range->end = start + (step * count);
@@ -1608,7 +1611,10 @@ hidpp20_adjustable_dpi_get_dpi_list(struct hidpp20_device *device,
 		} else {
 			axis->dpi_min = min(value, axis->dpi_min);
 			axis->dpi_max = max(value, axis->dpi_max);
-			assert(axis->num_dpi_ranges < HIDPP20_DPI_RANGES_MAX);
+			if (axis->num_dpi_ranges >= HIDPP20_DPI_RANGES_MAX) {
+				hidpp_log_error(&device->base, "DPI list has too many entries\n");
+				return -EINVAL;
+			}
 			range = &axis->dpi_ranges[axis->num_dpi_ranges++];
 			range->start = range->end = value;
 			range->step = 0;
@@ -1823,7 +1829,7 @@ hidpp20_ext_adjustable_dpi_get_dpi_list(struct hidpp20_device *device,
 	unsigned int buf_index = 0;
 	struct hidpp20_sensor_axis *axis;
 	struct hidpp20_sensor_dpi_range *range;
-	uint16_t last_value;
+	uint16_t last_value = 0;
 
 	if (axis_index > 2 || (!sensor->has_y && axis_index > 1))
 		return -ENOENT;
@@ -1873,9 +1879,19 @@ hidpp20_ext_adjustable_dpi_get_dpi_list(struct hidpp20_device *device,
 				uint16_t step = value & 0x1fff;
 				uint16_t start = last_value;
 				uint16_t end = get_unaligned_be_u16(&buffer[buf_index + 2]);
-				int count = (end - start) / step;
+				int count;
 
-				assert(axis->num_dpi_ranges < HIDPP20_DPI_RANGES_MAX);
+				if (step == 0) {
+					hidpp_log_error(&device->base,
+							"Invalid DPI list step range, step is zero\n");
+					return -EINVAL;
+				}
+				if (axis->num_dpi_ranges >= HIDPP20_DPI_RANGES_MAX) {
+					hidpp_log_error(&device->base, "DPI list has too many entries\n");
+					return -EINVAL;
+				}
+				count = (end - start) / step;
+
 				range = &axis->dpi_ranges[axis->num_dpi_ranges++];
 				range->start = start + step;
 				range->end = start + (step * count);
@@ -1886,7 +1902,10 @@ hidpp20_ext_adjustable_dpi_get_dpi_list(struct hidpp20_device *device,
 				buf_index += 4;
 			} else {
 				/* Singular value */
-				assert(axis->num_dpi_ranges < HIDPP20_DPI_RANGES_MAX);
+				if (axis->num_dpi_ranges >= HIDPP20_DPI_RANGES_MAX) {
+					hidpp_log_error(&device->base, "DPI list has too many entries\n");
+					return -EINVAL;
+				}
 				range = &axis->dpi_ranges[axis->num_dpi_ranges++];
 				range->start = range->end = value;
 				range->step = 0;
@@ -3329,6 +3348,10 @@ hidpp20_onboard_profiles_parse_profile_ext(struct hidpp20_device *device,
 		}
 	}
 
+	/* Keep the sector: a write starts from it, see write_profile_ext */
+	memcpy(profile->raw, data, min((size_t)profiles_list->sector_size, sizeof(profile->raw)));
+	profile->has_raw = true;
+
 	profile->report_rate = pdata->profile.report_rate;
 	profile->report_rate_wireless = pdata->profile.report_rate_wireless;
 	profile->default_dpi = pdata->profile.default_dpi;
@@ -3614,7 +3637,14 @@ hidpp20_onboard_profiles_write_profile_ext(struct hidpp20_device *device,
 	data = hidpp20_onboard_profiles_allocate_sector(profiles_list);
 	pdata = (union hidpp20_internal_profile_ext *)data;
 
+	/*
+	 * Start from the sector as it was read, so the fields that are not
+	 * decoded (reserved bytes, the alternate button bindings) are written
+	 * back as they were instead of being erased.
+	 */
 	memset(data, 0xff, profiles_list->sector_size);
+	if (profile->has_raw)
+		memcpy(data, profile->raw, min((size_t)sector_size, sizeof(profile->raw)));
 
 	pdata->profile.report_rate = profile->report_rate;
 	pdata->profile.report_rate_wireless = profile->report_rate_wireless;
@@ -3639,13 +3669,27 @@ hidpp20_onboard_profiles_write_profile_ext(struct hidpp20_device *device,
 
 	hidpp20_buttons_from_cpu(profile, pdata->profile.buttons, profiles_list->num_buttons);
 
-	memcpy(pdata->profile.name.txt, profile->name, sizeof(profile->name));
+	/*
+	 * An unnamed profile is all 0xff on the device and reads as an empty
+	 * name: write it back as 0xff, not as zeros.
+	 */
+	for (i = 0; i < sizeof(profile->name); i++) {
+		if (profile->name[i] != 0)
+			break;
+	}
+	if (i == sizeof(profile->name))
+		memset(pdata->profile.name.raw, 0xff, sizeof(pdata->profile.name.raw));
+	else
+		memcpy(pdata->profile.name.txt, profile->name, sizeof(profile->name));
 
 	rc = hidpp20_onboard_profiles_write_sector(device, sector, sector_size, data, true);
 	if (rc < 0) {
 		hidpp_log_error(&device->base, "failed to write profile\n");
 		return rc;
 	}
+
+	memcpy(profile->raw, data, min((size_t)sector_size, sizeof(profile->raw)));
+	profile->has_raw = true;
 
 	return 0;
 }

@@ -1118,7 +1118,7 @@ hidpp20drv_read_resolution_dpi(struct ratbag_profile *profile)
 				 * the ratbag resolution API only allows a
 				 * common range for each axis. */
 				dpi_min = max(dpi_min, sensor->y.dpi_min);
-				dpi_max = max(dpi_max, sensor->y.dpi_max);
+				dpi_max = min(dpi_max, sensor->y.dpi_max);
 
 				ratbag_resolution_set_resolution(res, sensor->x.dpi, sensor->y.dpi);
 				ratbag_resolution_set_cap(res,
@@ -1261,8 +1261,15 @@ hidpp20drv_update_resolution_dpi(struct ratbag_resolution *resolution,
 		if (!sensor->has_y)
 			dpi_y = dpi_x;
 
-		/* validate that the sensor accepts the given DPI */
-		if (!hidpp20drv_validate_dpi_ranges(sensor, dpi_x, dpi_y))
+		/*
+		 * Validate that the sensor accepts the given DPI. With onboard
+		 * profiles every resolution of a dirty profile comes through
+		 * here: only check the ones that were changed, so a value the
+		 * device already stores cannot fail the whole commit.
+		 */
+		if ((resolution->dirty ||
+		     !(drv_data->capabilities & HIDPP_CAP_ONBOARD_PROFILES_8100)) &&
+		    !hidpp20drv_validate_dpi_ranges(sensor, dpi_x, dpi_y))
 			return -EINVAL;
 	}
 
@@ -1273,10 +1280,12 @@ hidpp20drv_update_resolution_dpi(struct ratbag_resolution *resolution,
 		return hidpp20_adjustable_dpi_set_sensor_dpi(drv_data->dev, sensor, dpi_x);
 
 	if (drv_data->capabilities & HIDPP_CAP_ADJUSTABLE_RESOLUTION_2202)
+		/* keep the lift-off distance the sensor is set to */
 		return hidpp20_ext_adjustable_dpi_set_sensor_dpi(drv_data->dev,
 								 sensor,
 								 dpi_x, dpi_y,
-								 sensor->default_lod);
+								 sensor->lod ? sensor->lod :
+									       sensor->default_lod);
 
 	return -ENOTSUP;
 
@@ -1317,25 +1326,34 @@ hidpp20drv_update_report_rate_8100(struct ratbag_profile *profile, int hz)
 	struct ratbag_device *device = profile->device;
 	struct hidpp20drv_data *drv_data = ratbag_get_drv_data(device);
 	struct hidpp20_profile *h_profile;
-	unsigned value;
 
 	h_profile = &drv_data->profiles->profiles[profile->index];
 
 	/*
 	 * The profile stores a wired and a wireless rate. Set the rate of the
-	 * connection in use, restricted to that connection's range, and keep
-	 * the other connection's rate as it is.
+	 * connection in use and keep the other connection's rate as it is.
+	 * The rate must be one that connection offers: anything else has no
+	 * rate code and would be stored as 0xff.
 	 */
 	if (drv_data->capabilities & HIDPP_CAP_ADJUSTABLE_REPORT_RATE_8061) {
-		if (drv_data->wireless && drv_data->num_report_rates_wireless > 0) {
-			value = min(max((unsigned)hz, drv_data->report_rates_wireless_min),
-				    drv_data->report_rates_wireless_max);
-			h_profile->report_rate_wireless = hidpp20_ext_adjustable_report_rate_from_hz(value);
-		} else if (!drv_data->wireless && drv_data->num_report_rates > 0) {
-			value = min(max((unsigned)hz, drv_data->report_rates_min),
-				    drv_data->report_rates_max);
-			h_profile->report_rate = hidpp20_ext_adjustable_report_rate_from_hz(value);
+		bool wireless = drv_data->wireless && drv_data->num_report_rates_wireless > 0;
+		const unsigned int *rates = wireless ? drv_data->report_rates_wireless :
+						       drv_data->report_rates;
+		unsigned int nrates = wireless ? drv_data->num_report_rates_wireless :
+						 drv_data->num_report_rates;
+		unsigned int i;
+
+		for (i = 0; i < nrates; i++) {
+			if (rates[i] == (unsigned)hz)
+				break;
 		}
+		if (i == nrates)
+			return -EINVAL;
+
+		if (wireless)
+			h_profile->report_rate_wireless = hidpp20_ext_adjustable_report_rate_from_hz(hz);
+		else if (!drv_data->wireless)
+			h_profile->report_rate = hidpp20_ext_adjustable_report_rate_from_hz(hz);
 	} else {
 		h_profile->report_rate = 1000 / hz;
 		h_profile->report_rate_wireless = 0; /* not supported */
@@ -1614,7 +1632,7 @@ hidpp20drv_read_profile_8100(struct ratbag_profile *profile)
 			 * ratbag resolution API only allows a common range
 			 * between both axis. */
 			dpi_min = max(dpi_min, sensor->y.dpi_min);
-			dpi_max = max(dpi_max, sensor->y.dpi_max);
+			dpi_max = min(dpi_max, sensor->y.dpi_max);
 
 			ratbag_resolution_set_cap(res,
 						  RATBAG_RESOLUTION_CAP_SEPARATE_XY_RESOLUTION);

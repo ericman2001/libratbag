@@ -956,6 +956,12 @@ struct hidpp20_profile {
 	uint16_t powersave_timeout;
 	uint16_t poweroff_timeout;
 	uint8_t bhop_timeout;
+	/*
+	 * The profile's sector as last read or written (extended formats
+	 * only), so a write keeps the fields that are not decoded.
+	 */
+	uint8_t raw[256];
+	bool has_raw;
 	uint8_t report_rate;
 	uint8_t report_rate_wireless;
 	unsigned default_dpi;
