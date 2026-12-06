@@ -1050,9 +1050,12 @@ alienware_copy_profile(const struct alienware_data *drv_data, struct ratbag_prof
 }
 
 /*
- * Write the changed buttons to the selected slot the way AWCC does: SYNC x2,
- * then per button SET_BUTTON followed by SAVE with the keymap flag, then
- * SYNC. The buttons must have been validated with alienware_validate_buttons().
+ * Write the changed buttons to the selected slot: SYNC x2, SET_BUTTON for
+ * each button, SAVE with the keymap flag, then SYNC. AWCC sends a SAVE after
+ * every SET_BUTTON, but it only ever changes one button at a time; one SAVE
+ * persists all the buttons set before it, which saves a write per extra
+ * button. The buttons must have been validated with
+ * alienware_validate_buttons().
  */
 static int
 alienware_write_buttons(struct ratbag_device *device,
@@ -1062,6 +1065,7 @@ alienware_write_buttons(struct ratbag_device *device,
 {
 	struct ratbag_button *button;
 	uint8_t save[3 + 6] = { ALIENWARE_OP_SET, ALIENWARE_CMD_SAVE, 0x07 };
+	bool written[ALIENWARE_NUM_BUTTONS] = { false };
 	uint8_t type, number;
 	int rc;
 
@@ -1095,7 +1099,8 @@ alienware_write_buttons(struct ratbag_device *device,
 		/*
 		 * If this fails (e.g. the ack is lost), the mouse may or may
 		 * not have the new action: forget what the button holds, so
-		 * that the next commit writes it whatever it is set to.
+		 * that the next commit writes it whatever it is set to. It
+		 * stays that way until the SAVE has gone through.
 		 */
 		slot->actions[button->index].type = RATBAG_BUTTON_ACTION_TYPE_UNKNOWN;
 
@@ -1103,11 +1108,16 @@ alienware_write_buttons(struct ratbag_device *device,
 		if (rc)
 			return rc;
 		slot->types[id] = type;
+		written[button->index] = true;
+	}
 
-		rc = alienware_query(device, save, sizeof(save), NULL, 0);
-		if (rc)
-			return rc;
-		slot->actions[button->index] = button->action;
+	rc = alienware_query(device, save, sizeof(save), NULL, 0);
+	if (rc)
+		return rc;
+
+	ratbag_profile_for_each_button(profile, button) {
+		if (written[button->index])
+			slot->actions[button->index] = button->action;
 	}
 
 	return alienware_query(device, ALIENWARE_SYNC_REQ,
