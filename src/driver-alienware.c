@@ -57,9 +57,25 @@
  * The driver sends the same sequence. Verified on hardware: after this
  * sequence a changed DPI stage survived turning the mouse off and on.
  *
- * Only DPI stages, the active stage and the active stage's report rate are
- * supported for now. Button remapping (cmd 0x1a) is understood in part and
- * not exposed yet.
+ * Buttons have IDs 1-5 (left, right, middle, back, forward) and 9 (the
+ * button under the mouse, DPI stage cycle by default). Their mapping is read
+ * from two tables:
+ *   BUTTON_TYPES (0x02): byte <id> of the payload is the button's action
+ *     type: 0xff = default, 0x40 = mouse button, 0x41 = onboard profile
+ *     cycle, 0x44 = sniper (resolution alternate). 0x47 has been seen on
+ *     button 9 and behaves like its default (DPI cycle); written to another
+ *     button it does not cycle DPI stages.
+ *   BUTTON_CODES (0x04): 3 bytes per button, starting at payload byte 1, the
+ *     middle byte being the mouse button as a bitmask (0x01 left ... 0x10
+ *     forward) for type 0x40, 0xff otherwise.
+ * A button is remapped with "40 1a 07 00 <id> <type> 00 00 00 <button
+ * number>" (number 1-5, not the bitmask) and persisted with SAVE using the
+ * keymap flag ("<save word bytes 0-2> 00 00 01"). AWCC only remaps buttons 3,
+ * 4, 5 and 9, so the driver leaves left and right click alone.
+ *
+ * Only the live ("dynamic") profile is supported. The mouse can store four
+ * more presets (onboard profiles, see the 0x70 memory pages) which are not
+ * handled yet.
  */
 
 #include "config.h"
@@ -80,7 +96,10 @@
 #define ALIENWARE_OP_GET		0xc0
 
 #define ALIENWARE_CMD_STATUS		0x00
+#define ALIENWARE_CMD_BUTTON_TYPES	0x02
+#define ALIENWARE_CMD_BUTTON_CODES	0x04
 #define ALIENWARE_CMD_SET_SETTINGS	0x06
+#define ALIENWARE_CMD_SET_BUTTON	0x1a
 #define ALIENWARE_CMD_SETTINGS_CHANGED	0x07	/* notification, see above */
 #define ALIENWARE_CMD_SAVE		0x60
 #define ALIENWARE_CMD_GET_SETTINGS	0x73
@@ -105,8 +124,23 @@
 
 #define ALIENWARE_NUM_PROFILES		1
 #define ALIENWARE_NUM_RESOLUTIONS	5
-#define ALIENWARE_NUM_BUTTONS		0
+#define ALIENWARE_NUM_BUTTONS		6
 #define ALIENWARE_NUM_LEDS		0
+
+/* Button action types (BUTTON_TYPES table, SET_BUTTON) */
+#define ALIENWARE_BTN_DEFAULT		0xff
+#define ALIENWARE_BTN_MOUSE		0x40
+#define ALIENWARE_BTN_PROFILE_CYCLE	0x41
+#define ALIENWARE_BTN_SNIPER		0x44
+#define ALIENWARE_BTN_NATIVE		0x47	/* seen on button 9: its default */
+
+#define ALIENWARE_BTN_ID_DPI		9
+/* payload bytes to read: the tables are 0x3c and 0x1e bytes long */
+#define ALIENWARE_BUTTON_TYPES_LEN	(ALIENWARE_BTN_ID_DPI + 1)
+#define ALIENWARE_BUTTON_CODES_LEN	(1 + 3 * ALIENWARE_BTN_ID_DPI)
+
+/* Device button ID of each libratbag button index */
+static const uint8_t ALIENWARE_BUTTON_IDS[ALIENWARE_NUM_BUTTONS] = { 1, 2, 3, 4, 5, 9 };
 
 #define ALIENWARE_DPI_UNIT		100
 #define ALIENWARE_DPI_MIN		100
@@ -133,6 +167,12 @@ static const uint8_t ALIENWARE_STATUS_REQ[] = {
 };
 static const uint8_t ALIENWARE_SYNC_REQ[] = {
 	ALIENWARE_OP_SET, ALIENWARE_CMD_SYNC, 0x01, 0x00, 0x01
+};
+static const uint8_t ALIENWARE_BUTTON_TYPES_REQ[] = {
+	ALIENWARE_OP_GET, ALIENWARE_CMD_BUTTON_TYPES, 0x00
+};
+static const uint8_t ALIENWARE_BUTTON_CODES_REQ[] = {
+	ALIENWARE_OP_GET, ALIENWARE_CMD_BUTTON_CODES, 0x00
 };
 
 /* Report rate codes: 0-3 = 1000/500/250/125, 4-6 = 8000/4000/2000 */
@@ -357,6 +397,147 @@ alienware_read_state(struct ratbag_device *device, struct alienware_data *drv_da
 	return 0;
 }
 
+/* Button 9's default is DPI stage cycle, the others are their own button */
+static struct ratbag_button_action
+alienware_default_action(uint8_t id)
+{
+	struct ratbag_button_action cycle =
+		BUTTON_ACTION_SPECIAL(RATBAG_BUTTON_ACTION_SPECIAL_RESOLUTION_CYCLE_UP);
+	struct ratbag_button_action button = BUTTON_ACTION_BUTTON(id);
+
+	return id == ALIENWARE_BTN_ID_DPI ? cycle : button;
+}
+
+static bool
+alienware_action_equal(const struct ratbag_button_action *a,
+		       const struct ratbag_button_action *b)
+{
+	if (a->type != b->type)
+		return false;
+	if (a->type == RATBAG_BUTTON_ACTION_TYPE_BUTTON)
+		return a->action.button == b->action.button;
+	if (a->type == RATBAG_BUTTON_ACTION_TYPE_SPECIAL)
+		return a->action.special == b->action.special;
+	return false;
+}
+
+static struct ratbag_button_action
+alienware_action_from_device(uint8_t id, uint8_t type, uint8_t code)
+{
+	struct ratbag_button_action unknown = BUTTON_ACTION_UNKNOWN;
+	struct ratbag_button_action action = BUTTON_ACTION_UNKNOWN;
+
+	switch (type) {
+	case ALIENWARE_BTN_DEFAULT:
+	case ALIENWARE_BTN_NATIVE:
+		return alienware_default_action(id);
+	case ALIENWARE_BTN_MOUSE:
+		/* the code is a single-bit mask: 0x01 = button 1 ... 0x10 = 5 */
+		for (unsigned int n = 1; n <= 5; n++) {
+			if (code == (1 << (n - 1))) {
+				action.type = RATBAG_BUTTON_ACTION_TYPE_BUTTON;
+				action.action.button = n;
+				return action;
+			}
+		}
+		return unknown;
+	case ALIENWARE_BTN_PROFILE_CYCLE:
+		action.type = RATBAG_BUTTON_ACTION_TYPE_SPECIAL;
+		action.action.special = RATBAG_BUTTON_ACTION_SPECIAL_PROFILE_CYCLE_UP;
+		return action;
+	case ALIENWARE_BTN_SNIPER:
+		action.type = RATBAG_BUTTON_ACTION_TYPE_SPECIAL;
+		action.action.special = RATBAG_BUTTON_ACTION_SPECIAL_RESOLUTION_ALTERNATE;
+		return action;
+	default:
+		return unknown;
+	}
+}
+
+/*
+ * Encode an action for SET_BUTTON. Returns 0 and fills type/number, or
+ * -EINVAL if the button cannot do this action.
+ */
+static int
+alienware_action_to_device(uint8_t id, const struct ratbag_button_action *action,
+			   uint8_t *type, uint8_t *number)
+{
+	struct ratbag_button_action def = alienware_default_action(id);
+
+	*number = 0;
+
+	if (alienware_action_equal(action, &def)) {
+		*type = ALIENWARE_BTN_DEFAULT;
+		return 0;
+	}
+
+	/* AWCC does not remap left or right click */
+	if (id == 1 || id == 2)
+		return -EINVAL;
+
+	switch (action->type) {
+	case RATBAG_BUTTON_ACTION_TYPE_BUTTON:
+		if (action->action.button < 1 || action->action.button > 5)
+			return -EINVAL;
+		*type = ALIENWARE_BTN_MOUSE;
+		*number = action->action.button;
+		return 0;
+	case RATBAG_BUTTON_ACTION_TYPE_SPECIAL:
+		switch (action->action.special) {
+		case RATBAG_BUTTON_ACTION_SPECIAL_PROFILE_CYCLE_UP:
+			*type = ALIENWARE_BTN_PROFILE_CYCLE;
+			return 0;
+		case RATBAG_BUTTON_ACTION_SPECIAL_RESOLUTION_ALTERNATE:
+			*type = ALIENWARE_BTN_SNIPER;
+			return 0;
+		default:
+			/* DPI cycle only works as button 9's default */
+			return -EINVAL;
+		}
+	default:
+		return -EINVAL;
+	}
+}
+
+static int
+alienware_read_buttons(struct ratbag_device *device, struct ratbag_profile *profile)
+{
+	uint8_t types[ALIENWARE_BUTTON_TYPES_LEN];
+	uint8_t codes[ALIENWARE_BUTTON_CODES_LEN];
+	struct ratbag_button *button;
+	int rc;
+
+	rc = alienware_query(device, ALIENWARE_BUTTON_TYPES_REQ,
+			     ARRAY_LENGTH(ALIENWARE_BUTTON_TYPES_REQ),
+			     types, sizeof(types));
+	if (rc)
+		return rc;
+
+	rc = alienware_query(device, ALIENWARE_BUTTON_CODES_REQ,
+			     ARRAY_LENGTH(ALIENWARE_BUTTON_CODES_REQ),
+			     codes, sizeof(codes));
+	if (rc)
+		return rc;
+
+	ratbag_profile_for_each_button(profile, button) {
+		uint8_t id = ALIENWARE_BUTTON_IDS[button->index];
+		uint8_t code = codes[1 + 3 * (id - 1) + 1];
+		struct ratbag_button_action action;
+
+		action = alienware_action_from_device(id, types[id], code);
+		if (action.type == RATBAG_BUTTON_ACTION_TYPE_UNKNOWN)
+			log_debug(device->ratbag, "alienware: button %u: unknown type 0x%02x code 0x%02x\n",
+				  id, types[id], code);
+
+		ratbag_button_set_action(button, &action);
+		ratbag_button_enable_action_type(button, RATBAG_BUTTON_ACTION_TYPE_BUTTON);
+		if (id != 1 && id != 2)
+			ratbag_button_enable_action_type(button, RATBAG_BUTTON_ACTION_TYPE_SPECIAL);
+	}
+
+	return 0;
+}
+
 static void
 alienware_set_dpi_list(struct ratbag_resolution *resolution)
 {
@@ -422,6 +603,10 @@ alienware_probe(struct ratbag_device *device)
 			resolution->is_active = (resolution->index == active);
 			resolution->is_default = (resolution->index == active);
 		}
+
+		rc = alienware_read_buttons(device, profile);
+		if (rc)
+			goto err;
 	}
 
 	return 0;
@@ -461,6 +646,86 @@ alienware_save(struct ratbag_device *device, const struct alienware_data *drv_da
 	return 0;
 }
 
+/*
+ * Check every dirty button can be encoded. Returns the number of dirty
+ * buttons, or -EINVAL.
+ */
+static int
+alienware_validate_buttons(struct ratbag_device *device, struct ratbag_profile *profile)
+{
+	struct ratbag_button *button;
+	uint8_t type, number;
+	int dirty = 0;
+
+	ratbag_profile_for_each_button(profile, button) {
+		uint8_t id = ALIENWARE_BUTTON_IDS[button->index];
+
+		if (!button->dirty)
+			continue;
+		if (alienware_action_to_device(id, &button->action, &type, &number)) {
+			log_error(device->ratbag, "alienware: button %u cannot be set to this action\n", id);
+			return -EINVAL;
+		}
+		dirty++;
+	}
+
+	return dirty;
+}
+
+/*
+ * Write the dirty buttons the way AWCC does: SYNC x2, then per button
+ * SET_BUTTON followed by SAVE with the keymap flag, then SYNC.
+ * The buttons must have been validated with alienware_validate_buttons().
+ */
+static int
+alienware_write_buttons(struct ratbag_device *device,
+			const struct alienware_data *drv_data,
+			struct ratbag_profile *profile)
+{
+	struct ratbag_button *button;
+	uint8_t save[3 + 6] = { ALIENWARE_OP_SET, ALIENWARE_CMD_SAVE, 0x07 };
+	uint8_t type, number;
+	int rc;
+
+	/* save word bytes 0-2, then the keymap flag instead of the settings flag */
+	memcpy(&save[3], drv_data->save_word, 3);
+	save[3 + 3] = 0x00;
+	save[3 + 4] = 0x00;
+	save[3 + 5] = 0x01;
+
+	for (int i = 0; i < 2; i++) {
+		rc = alienware_query(device, ALIENWARE_SYNC_REQ,
+				     ARRAY_LENGTH(ALIENWARE_SYNC_REQ), NULL, 0);
+		if (rc)
+			return rc;
+	}
+
+	ratbag_profile_for_each_button(profile, button) {
+		uint8_t id = ALIENWARE_BUTTON_IDS[button->index];
+		uint8_t req[3 + 7] = { ALIENWARE_OP_SET, ALIENWARE_CMD_SET_BUTTON, 0x07 };
+
+		if (!button->dirty)
+			continue;
+
+		alienware_action_to_device(id, &button->action, &type, &number);
+		req[3] = 0x00;
+		req[4] = id;
+		req[5] = type;
+		req[9] = number;
+
+		rc = alienware_query(device, req, sizeof(req), NULL, 0);
+		if (rc)
+			return rc;
+
+		rc = alienware_query(device, save, sizeof(save), NULL, 0);
+		if (rc)
+			return rc;
+	}
+
+	return alienware_query(device, ALIENWARE_SYNC_REQ,
+			       ARRAY_LENGTH(ALIENWARE_SYNC_REQ), NULL, 0);
+}
+
 static int
 alienware_commit(struct ratbag_device *device)
 {
@@ -469,14 +734,20 @@ alienware_commit(struct ratbag_device *device)
 	struct ratbag_resolution *resolution;
 	uint8_t req[3 + ALIENWARE_SETTINGS_BLOCK_LEN];
 	uint8_t *settings = &req[3];
-	bool rate_changed;
+	bool rate_changed, settings_dirty;
 	unsigned int active;
 	int code = -EINVAL;
+	int dirty_buttons;
 	int rc;
 
 	ratbag_device_for_each_profile(device, profile) {
 		if (!profile->dirty)
 			continue;
+
+		/* Validate everything before writing anything */
+		dirty_buttons = alienware_validate_buttons(device, profile);
+		if (dirty_buttons < 0)
+			return dirty_buttons;
 
 		/*
 		 * Only touch a stage's rate if the profile's rate was changed:
@@ -484,6 +755,7 @@ alienware_commit(struct ratbag_device *device)
 		 * including an 8000 Hz stage while on the dongle.
 		 */
 		rate_changed = profile->hz != drv_data->rate_hz;
+		settings_dirty = rate_changed;
 		if (rate_changed) {
 			code = alienware_rate_to_code(profile->hz);
 			if (code < 0 || !alienware_rate_supported(device, profile->hz)) {
@@ -504,7 +776,13 @@ alienware_commit(struct ratbag_device *device)
 			alienware_set_stage_dpi(drv_data, resolution->index, resolution->dpi_x);
 			if (resolution->is_active)
 				drv_data->settings[ALIENWARE_SETTINGS_ACTIVE] = resolution->index;
+			if (resolution->dirty)
+				settings_dirty = true;
 		}
+
+		/* A button-only change must not rewrite the settings block */
+		if (!settings_dirty)
+			goto buttons;
 
 		active = drv_data->settings[ALIENWARE_SETTINGS_ACTIVE];
 		if (rate_changed)
@@ -545,6 +823,13 @@ alienware_commit(struct ratbag_device *device)
 		rc = alienware_save(device, drv_data);
 		if (rc)
 			return rc;
+
+buttons:
+		if (dirty_buttons > 0) {
+			rc = alienware_write_buttons(device, drv_data, profile);
+			if (rc)
+				return rc;
+		}
 	}
 
 	return 0;
