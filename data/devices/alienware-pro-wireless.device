@@ -1,0 +1,6 @@
+[Device]
+Name=Alienware Pro Wireless Gaming Mouse
+# 2120: 2.4 GHz dongle, 211f: wired (USB-C)
+DeviceMatch=usb:413c:2120;usb:413c:211f
+DeviceType=mouse
+Driver=alienware
