@@ -35,7 +35,10 @@
  *   byte 3+: payload
  *
  * A set is acknowledged with "40 <cmd> 03 00 ec ac". The device also sends
- * unsolicited reports, which are skipped while waiting for a reply.
+ * unsolicited reports, which are skipped while waiting for a reply. Reports
+ * that are already queued when a request is sent (notifications, or the late
+ * reply to a request that timed out) are discarded first, so they cannot be
+ * taken for the reply.
  *
  * Once the mouse has applied a settings write, it sends a "settings changed"
  * notification as a pair of "c0 07 0a" reports: the last payload byte is
@@ -87,14 +90,22 @@
  * active profile into it (it would be skipped otherwise). Slot 1 is always
  * enabled. AWCC also writes preset names to memory pages (0x70); the mouse
  * does not need them and the driver leaves them alone.
+ *
+ * There is no command to read all the slots at once: like AWCC at startup,
+ * the probe selects each slot in turn to read it. The selected slot survives
+ * a power cycle without a SAVE, so the mouse stores every select: the driver
+ * keeps track of the selected slot and does not send a select for the slot
+ * the mouse is already on.
  */
 
 #include "config.h"
 
 #include <errno.h>
+#include <poll.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <string.h>
+#include <unistd.h>
 
 #include "libratbag-private.h"
 #include "libratbag-hidraw.h"
@@ -131,6 +142,12 @@
 #define ALIENWARE_CHANGED_DONE		0x00
 /* How many 1 s read timeouts to wait for it */
 #define ALIENWARE_CHANGED_TRIES		3
+
+/*
+ * How many times a request is sent before giving up. Replies get lost now
+ * and then, mostly on the dongle; every request is safe to send twice.
+ */
+#define ALIENWARE_QUERY_TRIES		2
 
 /* AWCC sends SYNC this many times after a save */
 #define ALIENWARE_SYNC_COUNT		3
@@ -229,14 +246,26 @@ struct alienware_slot {
 	unsigned int rate_hz;
 	/* BUTTON_TYPES table: action type by button ID */
 	uint8_t types[ALIENWARE_BUTTON_TYPES_LEN];
+	/* each button's action, by libratbag button index */
+	struct ratbag_button_action actions[ALIENWARE_NUM_BUTTONS];
 	/* differs from factory contents, so the mouse cycles through it */
 	bool in_use;
+	/* the profile's enabled state as the driver last reported it */
+	bool enabled;
+	/*
+	 * A settings write failed (e.g. its ack was lost): the mouse may or
+	 * may not hold the new settings, so the next commit writes them again
+	 * even if they match what was last read.
+	 */
+	bool settings_unknown;
 };
 
 struct alienware_data {
 	struct alienware_slot slots[ALIENWARE_NUM_PROFILES];
 	/* sent with SAVE, see ALIENWARE_STATUS_SAVE_OFFSET */
 	uint8_t save_word[ALIENWARE_SAVE_LEN];
+	/* profile index of the slot the mouse is on, -1 if unknown */
+	int selected;
 };
 
 static uint8_t alienware_expected_op;
@@ -285,12 +314,34 @@ alienware_wait_settings_changed(struct ratbag_device *device)
 }
 
 /*
+ * Discard the input reports that are already queued, so that a request's
+ * reply can only be a report that arrived after the request was sent.
+ */
+static void
+alienware_drain(struct ratbag_device *device)
+{
+	uint8_t buf[ALIENWARE_REPORT_SIZE + 1];
+	struct pollfd fds = { .fd = device->hidraw[0].fd, .events = POLLIN };
+	int count = 0;
+
+	/* the kernel queues at most 64 reports */
+	while (count < 128 && poll(&fds, 1, 0) > 0 && (fds.revents & POLLIN)) {
+		if (read(fds.fd, buf, sizeof(buf)) <= 0)
+			break;
+		count++;
+	}
+
+	if (count)
+		log_debug(device->ratbag, "alienware: discarded %d queued report(s)\n", count);
+}
+
+/*
  * Send a request and wait for its reply. req is the raw report, starting with
  * the op and command bytes; the remainder is zero-padded. The length byte is
  * not always the number of bytes that follow (e.g. "c0 73 11" asks for the
  * 0x11-byte settings block), so requests are passed exactly as AWCC sends
  * them. On success, the reply payload (up to reply_len bytes) is copied to
- * reply if given.
+ * reply if given. A request that gets no reply is sent again.
  */
 static int
 alienware_query(struct ratbag_device *device, const uint8_t *req, size_t req_len,
@@ -309,17 +360,27 @@ alienware_query(struct ratbag_device *device, const uint8_t *req, size_t req_len
 	cmd = req[1];
 	memcpy(&out[1], req, req_len);
 
-	rc = ratbag_hidraw_output_report(device, out, sizeof(out));
-	if (rc < 0) {
-		log_error(device->ratbag, "alienware: failed to send command 0x%02x: %s\n",
-			  cmd, strerror(-rc));
-		return rc;
-	}
+	for (int tries = 1; tries <= ALIENWARE_QUERY_TRIES; tries++) {
+		/* this also drops the late reply to an earlier try */
+		alienware_drain(device);
 
-	alienware_expected_op = op;
-	alienware_expected_cmd = cmd;
-	rc = ratbag_hidraw_read_input_report(device, in, ALIENWARE_REPORT_SIZE,
-					     alienware_reply_filter);
+		rc = ratbag_hidraw_output_report(device, out, sizeof(out));
+		if (rc < 0) {
+			log_error(device->ratbag, "alienware: failed to send command 0x%02x: %s\n",
+				  cmd, strerror(-rc));
+			return rc;
+		}
+
+		alienware_expected_op = op;
+		alienware_expected_cmd = cmd;
+		rc = ratbag_hidraw_read_input_report(device, in, ALIENWARE_REPORT_SIZE,
+						     alienware_reply_filter);
+		if (rc != -ETIMEDOUT)
+			break;
+		if (tries < ALIENWARE_QUERY_TRIES)
+			log_debug(device->ratbag, "alienware: no reply to command 0x%02x, sending it again\n",
+				  cmd);
+	}
 	if (rc < 0) {
 		log_error(device->ratbag, "alienware: no reply to command 0x%02x: %s\n",
 			  cmd, strerror(-rc));
@@ -328,7 +389,7 @@ alienware_query(struct ratbag_device *device, const uint8_t *req, size_t req_len
 
 	if (op == ALIENWARE_OP_SET) {
 		/* ack: 40 <cmd> 03 00 ec ac */
-		if (in[2] < 1 || in[3] != 0x00) {
+		if (rc < 4 || in[2] < 1 || in[3] != 0x00) {
 			log_error(device->ratbag, "alienware: command 0x%02x failed (status 0x%02x)\n",
 				  cmd, in[3]);
 			return -EIO;
@@ -341,6 +402,12 @@ alienware_query(struct ratbag_device *device, const uint8_t *req, size_t req_len
 	 * payload (e.g. "c0 73 11" is followed by 0x12 bytes of settings), so
 	 * copy what the caller asked for: the report is always 64 bytes.
 	 */
+	if ((size_t)rc < 3 + reply_len) {
+		log_error(device->ratbag, "alienware: short reply to command 0x%02x (%d bytes)\n",
+			  cmd, rc);
+		return -EIO;
+	}
+
 	if (reply)
 		memcpy(reply, &in[3], reply_len);
 
@@ -438,20 +505,38 @@ alienware_read_status(struct ratbag_device *device, struct alienware_data *drv_d
 		return -EIO;
 	}
 	*index = slot - 1;
+	drv_data->selected = slot - 1;
 
 	return 0;
 }
 
+/*
+ * Select a slot, unless the mouse is already on it: the mouse stores the
+ * selected slot, so a select is a write.
+ */
 static int
 alienware_select_slot(struct ratbag_device *device, unsigned int index)
 {
+	struct alienware_data *drv_data = ratbag_get_drv_data(device);
 	uint8_t req[] = {
 		ALIENWARE_OP_SET, ALIENWARE_CMD_SELECT_SLOT, 0x01, 0x00, index + 1
 	};
+	int rc;
+
+	if (drv_data->selected == (int)index)
+		return 0;
 
 	log_debug(device->ratbag, "alienware: selecting slot %u\n", index + 1);
 
-	return alienware_query(device, req, sizeof(req), NULL, 0);
+	/* if this fails, the mouse may or may not have changed slot */
+	drv_data->selected = -1;
+	rc = alienware_query(device, req, sizeof(req), NULL, 0);
+	if (rc)
+		return rc;
+
+	drv_data->selected = index;
+
+	return 0;
 }
 
 /*
@@ -505,6 +590,18 @@ alienware_action_equal(const struct ratbag_button_action *a,
 	if (a->type == RATBAG_BUTTON_ACTION_TYPE_SPECIAL)
 		return a->action.special == b->action.special;
 	return false;
+}
+
+/*
+ * Whether a button has to be written: libratbag marks a button dirty
+ * whenever it is set, even to the action it already has.
+ */
+static bool
+alienware_button_changed(const struct alienware_slot *slot,
+			 const struct ratbag_button *button)
+{
+	return button->dirty &&
+	       !alienware_action_equal(&button->action, &slot->actions[button->index]);
 }
 
 static struct ratbag_button_action
@@ -618,9 +715,16 @@ alienware_read_buttons(struct ratbag_device *device, struct alienware_slot *slot
 				  id, types[id], code);
 
 		ratbag_button_set_action(button, &action);
-		ratbag_button_enable_action_type(button, RATBAG_BUTTON_ACTION_TYPE_BUTTON);
-		if (id != 1 && id != 2)
+		slot->actions[button->index] = action;
+		/*
+		 * Left and right click cannot be remapped: with no action
+		 * type enabled, libratbag refuses a change straight away
+		 * instead of the driver failing the commit.
+		 */
+		if (id != 1 && id != 2) {
+			ratbag_button_enable_action_type(button, RATBAG_BUTTON_ACTION_TYPE_BUTTON);
 			ratbag_button_enable_action_type(button, RATBAG_BUTTON_ACTION_TYPE_SPECIAL);
+		}
 	}
 
 	return 0;
@@ -695,6 +799,8 @@ alienware_read_slot(struct ratbag_device *device, struct alienware_data *drv_dat
 		return -EIO;
 	}
 
+	slot->settings_unknown = false;
+
 	rc = alienware_read_buttons(device, slot, profile);
 	if (rc)
 		return rc;
@@ -720,6 +826,7 @@ alienware_probe(struct ratbag_device *device)
 		return rc;
 
 	drv_data = zalloc(sizeof(*drv_data));
+	drv_data->selected = -1;
 	ratbag_set_drv_data(device, drv_data);
 
 	rc = alienware_read_status(device, drv_data, &active);
@@ -757,6 +864,7 @@ alienware_probe(struct ratbag_device *device)
 		profile->is_enabled = profile->index == 0 ||
 				      drv_data->slots[profile->index].in_use ||
 				      profile->is_active;
+		drv_data->slots[profile->index].enabled = profile->is_enabled;
 	}
 
 	/* Reading selected each slot in turn: go back to the one in use */
@@ -804,11 +912,12 @@ alienware_save(struct ratbag_device *device, const struct alienware_data *drv_da
 }
 
 /*
- * Check every dirty button can be encoded. Returns the number of dirty
- * buttons, or -EINVAL.
+ * Check every button to write can be encoded. Returns the number of buttons
+ * to write, or -EINVAL.
  */
 static int
-alienware_validate_buttons(struct ratbag_device *device, struct ratbag_profile *profile)
+alienware_validate_buttons(struct ratbag_device *device, const struct alienware_slot *slot,
+			   struct ratbag_profile *profile)
 {
 	struct ratbag_button *button;
 	uint8_t type, number;
@@ -817,7 +926,7 @@ alienware_validate_buttons(struct ratbag_device *device, struct ratbag_profile *
 	ratbag_profile_for_each_button(profile, button) {
 		uint8_t id = ALIENWARE_BUTTON_IDS[button->index];
 
-		if (!button->dirty)
+		if (!alienware_button_changed(slot, button))
 			continue;
 		if (alienware_action_to_device(id, &button->action, &type, &number)) {
 			log_error(device->ratbag, "alienware: button %u cannot be set to this action\n", id);
@@ -836,7 +945,7 @@ alienware_validate_profile(struct ratbag_device *device, const struct alienware_
 	struct ratbag_resolution *resolution;
 	int rc;
 
-	rc = alienware_validate_buttons(device, profile);
+	rc = alienware_validate_buttons(device, slot, profile);
 	if (rc < 0)
 		return rc;
 
@@ -891,7 +1000,7 @@ alienware_build_settings(const struct alienware_slot *slot, struct ratbag_profil
 	return memcmp(settings, slot->settings, ALIENWARE_SETTINGS_BLOCK_LEN) != 0;
 }
 
-/* The BUTTON_TYPES table the slot will hold once the dirty buttons are written */
+/* The BUTTON_TYPES table the slot will hold once the changed buttons are written */
 static void
 alienware_build_types(const struct alienware_slot *slot, struct ratbag_profile *profile,
 		      uint8_t *types)
@@ -904,7 +1013,7 @@ alienware_build_types(const struct alienware_slot *slot, struct ratbag_profile *
 	ratbag_profile_for_each_button(profile, button) {
 		uint8_t id = ALIENWARE_BUTTON_IDS[button->index];
 
-		if (button->dirty &&
+		if (alienware_button_changed(slot, button) &&
 		    alienware_action_to_device(id, &button->action, &type, &number) == 0)
 			types[id] = type;
 	}
@@ -941,7 +1050,7 @@ alienware_copy_profile(const struct alienware_data *drv_data, struct ratbag_prof
 }
 
 /*
- * Write the dirty buttons to the selected slot the way AWCC does: SYNC x2,
+ * Write the changed buttons to the selected slot the way AWCC does: SYNC x2,
  * then per button SET_BUTTON followed by SAVE with the keymap flag, then
  * SYNC. The buttons must have been validated with alienware_validate_buttons().
  */
@@ -973,7 +1082,7 @@ alienware_write_buttons(struct ratbag_device *device,
 		uint8_t id = ALIENWARE_BUTTON_IDS[button->index];
 		uint8_t req[3 + 7] = { ALIENWARE_OP_SET, ALIENWARE_CMD_SET_BUTTON, 0x07 };
 
-		if (!button->dirty)
+		if (!alienware_button_changed(slot, button))
 			continue;
 		if (alienware_action_to_device(id, &button->action, &type, &number))
 			return -EINVAL;
@@ -983,6 +1092,13 @@ alienware_write_buttons(struct ratbag_device *device,
 		req[5] = type;
 		req[9] = number;
 
+		/*
+		 * If this fails (e.g. the ack is lost), the mouse may or may
+		 * not have the new action: forget what the button holds, so
+		 * that the next commit writes it whatever it is set to.
+		 */
+		slot->actions[button->index].type = RATBAG_BUTTON_ACTION_TYPE_UNKNOWN;
+
 		rc = alienware_query(device, req, sizeof(req), NULL, 0);
 		if (rc)
 			return rc;
@@ -991,6 +1107,7 @@ alienware_write_buttons(struct ratbag_device *device,
 		rc = alienware_query(device, save, sizeof(save), NULL, 0);
 		if (rc)
 			return rc;
+		slot->actions[button->index] = button->action;
 	}
 
 	return alienware_query(device, ALIENWARE_SYNC_REQ,
@@ -1010,6 +1127,7 @@ alienware_write_settings(struct ratbag_device *device, const struct alienware_da
 	memcpy(&req[3], settings, ALIENWARE_SETTINGS_BLOCK_LEN);
 	req[3 + ALIENWARE_SETTINGS_APPLY] = 0x01;
 
+	slot->settings_unknown = true;
 	rc = alienware_query(device, req, sizeof(req), NULL, 0);
 	if (rc)
 		return rc;
@@ -1021,13 +1139,21 @@ alienware_write_settings(struct ratbag_device *device, const struct alienware_da
 	slot->settings[ALIENWARE_SETTINGS_APPLY] = 0x00;
 
 	/* Persist it the way AWCC's Save does: SAVE, then SYNC x3 */
-	return alienware_save(device, drv_data);
+	rc = alienware_save(device, drv_data);
+	if (rc)
+		return rc;
+
+	slot->settings_unknown = false;
+
+	return 0;
 }
 
 /*
  * Write a profile's changes to its slot. If the profile is being enabled
  * and its slot would still hold factory contents, the mouse would skip it,
- * so it starts as a copy of the active profile instead.
+ * so it starts as a copy of the active profile instead. This is only for a
+ * profile the user enables: one that was only enabled because the mouse was
+ * on its unused slot is left alone when the mouse moves off it.
  */
 static int
 alienware_write_profile(struct ratbag_device *device, struct alienware_data *drv_data,
@@ -1040,20 +1166,22 @@ alienware_write_profile(struct ratbag_device *device, struct alienware_data *drv
 	int dirty_buttons;
 	int rc;
 
-	settings_changed = alienware_build_settings(slot, profile, settings);
+	settings_changed = alienware_build_settings(slot, profile, settings) ||
+			   slot->settings_unknown;
 	alienware_build_types(slot, profile, types);
 
-	if (profile->index > 0 && profile->is_enabled && !slot->in_use &&
+	if (profile->index > 0 && profile->is_enabled && !slot->enabled &&
 	    profile != active_profile &&
 	    !alienware_slot_differs_from_factory(settings, types)) {
 		log_info(device->ratbag, "alienware: profile %u has factory settings, which the mouse skips: copying profile %u into it\n",
 			 profile->index, active_profile->index);
 		alienware_copy_profile(drv_data, profile, active_profile, settings);
-		settings_changed = memcmp(settings, slot->settings,
+		settings_changed = slot->settings_unknown ||
+				   memcmp(settings, slot->settings,
 					  ALIENWARE_SETTINGS_BLOCK_LEN) != 0;
 	}
 
-	dirty_buttons = alienware_validate_buttons(device, profile);
+	dirty_buttons = alienware_validate_buttons(device, slot, profile);
 	if (dirty_buttons < 0)
 		return dirty_buttons;
 
@@ -1138,6 +1266,81 @@ alienware_clear_slot(struct ratbag_device *device, struct alienware_data *drv_da
 	return alienware_read_slot(device, drv_data, profile);
 }
 
+/*
+ * Re-read the selected slot's settings before a commit: the DPI button
+ * changes the active stage behind libratbag's back (its first press only
+ * shows the current stage on the LED, further presses move to the next
+ * stage; verified on hardware that GET_SETTINGS then returns the new active
+ * stage), and writing the settings
+ * as last read would put the mouse back on the old stage (and apply a rate
+ * change to it). What the user has changed in the profile and not committed
+ * yet is kept; everything else follows the mouse.
+ */
+static int
+alienware_refresh_settings(struct ratbag_device *device, struct alienware_slot *slot,
+			   struct ratbag_profile *profile)
+{
+	uint8_t settings[ALIENWARE_SETTINGS_BLOCK_LEN];
+	struct ratbag_resolution *resolution;
+	unsigned int old_active = slot->settings[ALIENWARE_SETTINGS_ACTIVE];
+	unsigned int pending_active = old_active;
+	unsigned int pending_dpi[ALIENWARE_NUM_RESOLUTIONS] = { 0 };
+	unsigned int pending_hz = profile->hz;
+	bool rate_pending = profile->hz != slot->rate_hz;
+	bool active_pending;
+	int rc;
+
+	rc = alienware_query(device, ALIENWARE_GET_SETTINGS_REQ,
+			     ARRAY_LENGTH(ALIENWARE_GET_SETTINGS_REQ),
+			     settings, sizeof(settings));
+	if (rc)
+		return rc;
+
+	if (settings[ALIENWARE_SETTINGS_ACTIVE] >= ALIENWARE_NUM_RESOLUTIONS) {
+		log_error(device->ratbag, "alienware: slot %u: invalid active stage %u\n",
+			  profile->index + 1, settings[ALIENWARE_SETTINGS_ACTIVE]);
+		return -EIO;
+	}
+
+	/* this is what the mouse holds, whatever became of a failed write */
+	slot->settings_unknown = false;
+
+	if (memcmp(settings, slot->settings, sizeof(settings)) == 0)
+		return 0;
+
+	log_debug(device->ratbag, "alienware: slot %u was changed on the mouse (stage %u -> %u)\n",
+		  profile->index + 1, old_active, settings[ALIENWARE_SETTINGS_ACTIVE]);
+
+	ratbag_profile_for_each_resolution(profile, resolution) {
+		if (resolution->dpi_x != alienware_get_stage_dpi(slot->settings, resolution->index))
+			pending_dpi[resolution->index] = resolution->dpi_x;
+		if (resolution->is_active)
+			pending_active = resolution->index;
+	}
+	active_pending = pending_active != old_active;
+
+	/* Take the profile from the mouse, then put the pending changes back */
+	memcpy(slot->settings, settings, sizeof(settings));
+	profile->hz = slot->rate_hz;
+	alienware_slot_to_profile(device, slot, profile);
+	slot->in_use = alienware_slot_differs_from_factory(slot->settings, slot->types);
+
+	ratbag_profile_for_each_resolution(profile, resolution) {
+		unsigned int dpi = pending_dpi[resolution->index];
+
+		if (dpi)
+			ratbag_resolution_set_resolution(resolution, dpi, dpi);
+		if (active_pending) {
+			resolution->is_active = (resolution->index == pending_active);
+			resolution->is_default = resolution->is_active;
+		}
+	}
+	if (rate_pending)
+		profile->hz = pending_hz;
+
+	return 0;
+}
+
 static int
 alienware_commit(struct ratbag_device *device)
 {
@@ -1147,18 +1350,11 @@ alienware_commit(struct ratbag_device *device)
 	unsigned int selected;
 	int rc;
 
-	/* Validate everything before writing anything */
 	ratbag_device_for_each_profile(device, profile) {
 		if (profile->is_active)
 			active_profile = profile;
 		if (profile->is_active_dirty)
 			active_changed = true;
-		if (!profile->dirty)
-			continue;
-
-		rc = alienware_validate_profile(device, &drv_data->slots[profile->index], profile);
-		if (rc)
-			return rc;
 	}
 
 	if (!active_profile)
@@ -1184,9 +1380,33 @@ alienware_commit(struct ratbag_device *device)
 		}
 	}
 
+	/*
+	 * Likewise the DPI button changes the active stage of the slot the
+	 * mouse is on. Reading it costs no write; the other slots can only
+	 * have changed if the mouse was cycled to them and back, and reading
+	 * them would take a select each, so they are not re-read.
+	 */
+	ratbag_device_for_each_profile(device, profile) {
+		if (profile->index != selected)
+			continue;
+
+		rc = alienware_refresh_settings(device, &drv_data->slots[selected], profile);
+		if (rc)
+			return rc;
+	}
+
+	/* Validate everything before writing anything */
+	ratbag_device_for_each_profile(device, profile) {
+		if (!profile->dirty)
+			continue;
+
+		rc = alienware_validate_profile(device, &drv_data->slots[profile->index], profile);
+		if (rc)
+			return rc;
+	}
+
 	ratbag_device_for_each_profile(device, profile) {
 		struct alienware_slot *slot = &drv_data->slots[profile->index];
-		bool enabled;
 
 		if (!profile->dirty)
 			continue;
@@ -1200,20 +1420,35 @@ alienware_commit(struct ratbag_device *device)
 			rc = alienware_write_profile(device, drv_data, profile, active_profile);
 		}
 		if (rc)
-			return rc;
+			goto err;
 
 		alienware_slot_to_profile(device, slot, profile);
 		slot->in_use = alienware_slot_differs_from_factory(slot->settings, slot->types);
+	}
 
-		enabled = profile->index == 0 || slot->in_use || profile->is_active;
+	/*
+	 * Every profile, not only the dirty ones: a profile that was enabled
+	 * only because the mouse was on its unused slot stops being so when a
+	 * cycle button moves the mouse off it.
+	 */
+	ratbag_device_for_each_profile(device, profile) {
+		struct alienware_slot *slot = &drv_data->slots[profile->index];
+		bool enabled = profile->index == 0 || slot->in_use || profile->is_active;
+
 		if (enabled != profile->is_enabled)
 			log_info(device->ratbag, "alienware: profile %u is now %s: the mouse only uses profiles that differ from factory settings\n",
 				 profile->index, enabled ? "enabled" : "disabled");
 		profile->is_enabled = enabled;
+		slot->enabled = enabled;
 	}
 
 	/* Leave the mouse on the active profile's slot */
 	return alienware_select_slot(device, active_profile->index);
+
+err:
+	/* Don't leave the mouse on the slot of a profile that is not active */
+	alienware_select_slot(device, active_profile->index);
+	return rc;
 }
 
 static int
