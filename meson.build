@@ -579,10 +579,14 @@ test(
 
 # ratbag-command uses Swig bindings to call libratbag directly
 swig = find_program('swig')
+# The depfile lists the headers SWIG reads (e.g. hidpp20.h via hidpp.i), so
+# the bindings are regenerated when those change, not only when the .i does.
 swig_gen = generator(
     swig,
     output: ['@BASENAME@.c'],
+    depfile: '@BASENAME@.d',
     arguments: ['-python', '-py3', '-o', './@OUTPUT@',
+                '-MMD', '-MF', '@DEPFILE@',
                 '-outdir', '.',
                 '-I' + join_paths(project_source_root, 'src'),
                 '-I' + join_paths(project_source_root, 'tools'),
