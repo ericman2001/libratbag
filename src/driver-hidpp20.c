@@ -37,6 +37,7 @@
 
 #include <linux/types.h>
 #include <errno.h>
+#include <libudev.h>
 #include <stdio.h>
 #include <string.h>
 #include <unistd.h>
@@ -82,6 +83,8 @@ struct hidpp20drv_data {
 	unsigned int report_rates_wireless_min;
 	unsigned int report_rates_wireless_max;
 	unsigned int num_report_rates_wireless;
+	/* connected through a wireless receiver (else wired) */
+	bool wireless;
 
 	unsigned int num_profiles;
 	unsigned int num_resolutions;
@@ -974,6 +977,36 @@ hidpp20drv_parse_report_rates_bitflags_8061(uint16_t bitflags,
 	return nrates;
 }
 
+/*
+ * A device connected through a receiver is a HID device created by the
+ * receiver's driver (logitech-dj), so its parent is the receiver's HID
+ * device. A wired device's HID parent is its USB interface.
+ */
+static bool
+hidpp20drv_is_behind_receiver(struct ratbag_device *device)
+{
+	struct udev_device *hid, *parent;
+	const char *subsystem;
+
+	hid = udev_device_get_parent_with_subsystem_devtype(device->udev_device, "hid", NULL);
+	if (!hid)
+		return false;
+
+	parent = udev_device_get_parent(hid);
+	if (!parent)
+		return false;
+
+	subsystem = udev_device_get_subsystem(parent);
+	return subsystem && streq(subsystem, "hid");
+}
+
+static enum hidpp20_ext_rate_conn_type
+hidpp20drv_rate_conn_type(const struct hidpp20drv_data *drv_data)
+{
+	return drv_data->wireless ? HIDPP20_EXT_RATE_CONN_TYPE_LIGHTSPEED :
+				    HIDPP20_EXT_RATE_CONN_TYPE_WIRED;
+}
+
 static int
 hidpp20drv_read_report_rate_8061(struct ratbag_device *device)
 {
@@ -1012,13 +1045,11 @@ hidpp20drv_read_report_rate_8061(struct ratbag_device *device)
 							    &drv_data->report_rates_wireless_max);
 
 	/*
-	 * FIXME: The hidpp20 driver does not currently know if a device is via
-	 * a wireless recevier so assume the device is a wired connection. This
-	 * report rate read mechanism is only used when profiles are not used
-	 * or are unsupported.
+	 * The rate of the connection in use. This is only used when onboard
+	 * profiles are not used or are unsupported.
 	 */
 	rc = hidpp20_ext_adjustable_report_rate_get_report_rate(drv_data->dev,
-								HIDPP20_EXT_RATE_CONN_TYPE_WIRED,
+								hidpp20drv_rate_conn_type(drv_data),
 								&rate);
 	if (rc)
 		return rc;
@@ -1119,11 +1150,15 @@ hidpp20drv_read_resolution_dpi(struct ratbag_profile *profile)
 		if (rc < 0 && drv_data->report_rates[0] == 0)
 			return rc;
 
-		/* FIXME: Handle wired/wireless rate differences. See
-		 * hidpp20drv_read_report_rate_8061. */
-		ratbag_profile_set_report_rate_list(profile,
-						    drv_data->report_rates,
-						    drv_data->num_report_rates);
+		/* The rates of the connection in use */
+		if (drv_data->wireless && drv_data->num_report_rates_wireless > 0)
+			ratbag_profile_set_report_rate_list(profile,
+							    drv_data->report_rates_wireless,
+							    drv_data->num_report_rates_wireless);
+		else
+			ratbag_profile_set_report_rate_list(profile,
+							    drv_data->report_rates,
+							    drv_data->num_report_rates);
 	} else {
 		ratbag_profile_set_report_rate_list(profile, &default_rate, 1);
 	}
@@ -1287,28 +1322,19 @@ hidpp20drv_update_report_rate_8100(struct ratbag_profile *profile, int hz)
 	h_profile = &drv_data->profiles->profiles[profile->index];
 
 	/*
-	 * FIXME: Handle wireless report rate independently of wired, for now
-	 * allow the report rate to be configured for the mode that supports
-	 * the highest rate (e.g. wireless) and restrict the alternate mode
-	 * reported rate to its maximum. This allows for configuring e.g. the
-	 * wireless rate as 2000hz when the wired rate is limited to 1000hz
-	 * (e.g. G Pro X Superlight 2)
+	 * The profile stores a wired and a wireless rate. Set the rate of the
+	 * connection in use, restricted to that connection's range, and keep
+	 * the other connection's rate as it is.
 	 */
 	if (drv_data->capabilities & HIDPP_CAP_ADJUSTABLE_REPORT_RATE_8061) {
-		/* Restrict wired report rate */
-		h_profile->report_rate = 0;
-		if (drv_data->num_report_rates > 0) {
-			value = min(max((unsigned)hz, drv_data->report_rates_min),
-				    drv_data->report_rates_max);
-			h_profile->report_rate = hidpp20_ext_adjustable_report_rate_from_hz(value);
-		}
-
-		/* Restrict wireless report rate */
-		h_profile->report_rate_wireless = 0;
-		if (drv_data->num_report_rates_wireless > 0) {
+		if (drv_data->wireless && drv_data->num_report_rates_wireless > 0) {
 			value = min(max((unsigned)hz, drv_data->report_rates_wireless_min),
 				    drv_data->report_rates_wireless_max);
 			h_profile->report_rate_wireless = hidpp20_ext_adjustable_report_rate_from_hz(value);
+		} else if (!drv_data->wireless && drv_data->num_report_rates > 0) {
+			value = min(max((unsigned)hz, drv_data->report_rates_min),
+				    drv_data->report_rates_max);
+			h_profile->report_rate = hidpp20_ext_adjustable_report_rate_from_hz(value);
 		}
 	} else {
 		h_profile->report_rate = 1000 / hz;
@@ -1597,13 +1623,11 @@ hidpp20drv_read_profile_8100(struct ratbag_profile *profile)
 	}
 
 	/*
-	 * FIXME: Handle wired/wrieless independently, for now parse the
-	 * highest rate, and allow the available rates to be the highest of
-	 * wired/wrieless where present. See hidpp20drv_update_report_rate_8100
-	 * for additional details.
+	 * Offer and report the rate of the connection in use: the profile
+	 * stores a wired and a wireless rate (see
+	 * hidpp20drv_update_report_rate_8100).
 	 */
-	if (drv_data->num_report_rates_wireless > 0 &&
-	    drv_data->report_rates_wireless_max > drv_data->report_rates_max) {
+	if (drv_data->wireless && drv_data->num_report_rates_wireless > 0) {
 		ratbag_profile_set_report_rate_list(profile,
 						    drv_data->report_rates_wireless,
 						    drv_data->num_report_rates_wireless);
@@ -1614,11 +1638,9 @@ hidpp20drv_read_profile_8100(struct ratbag_profile *profile)
 	}
 
 	if (drv_data->capabilities & HIDPP_CAP_ADJUSTABLE_REPORT_RATE_8061) {
-		/* FIXME: Handle wired/wrieless independently, for now use the
-		 * highest rate */
-		unsigned wired = hidpp20_ext_adjustable_report_rate_to_hz(p->report_rate);
-		unsigned wireless = hidpp20_ext_adjustable_report_rate_to_hz(p->report_rate_wireless);
-		profile->hz = max(wired, wireless);
+		uint8_t rate = drv_data->wireless ? p->report_rate_wireless : p->report_rate;
+
+		profile->hz = hidpp20_ext_adjustable_report_rate_to_hz(rate);
 	} else {
 		profile->hz = 1000 / max(1, p->report_rate);
 	}
@@ -2120,6 +2142,9 @@ hidpp20drv_probe(struct ratbag_device *device)
 	dev->quirks = ratbag_device_data_hidpp20_get_quirks(device->data);
 
 	drv_data->dev = dev;
+	drv_data->wireless = hidpp20drv_is_behind_receiver(device);
+	log_debug(device->ratbag, "'%s' is connected %s\n", ratbag_device_get_name(device),
+		  drv_data->wireless ? "through a receiver" : "directly");
 
 	log_debug(device->ratbag, "'%s' is using protocol v%d.%d\n", ratbag_device_get_name(device), dev->proto_major, dev->proto_minor);
 
