@@ -48,6 +48,7 @@ logitech_receivers = [
     0xC545,  # USB_DEVICE_ID_LOGITECH_NANO_RECEIVER_LIGHTSPEED_1_2
     0xC547,  # USB_DEVICE_ID_LOGITECH_NANO_RECEIVER_LIGHTSPEED_1_3
     0xC548,  # Bolt receiver
+    0xC54D,  # LIGHTSPEED receiver (G Pro X Superlight 2)
 ]
 RECEIVERS = [f"usb:046d:{r:04x}" for r in logitech_receivers]
 
