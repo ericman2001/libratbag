@@ -533,6 +533,14 @@ alienware_commit(struct ratbag_device *device)
 		else /* unknown code: don't treat the stale rate as a change next time */
 			drv_data->rate_hz = profile->hz;
 
+		/*
+		 * The mouse has no separate default stage: it powers on in the
+		 * saved active stage, so the default follows the active stage
+		 * (as at probe).
+		 */
+		ratbag_profile_for_each_resolution(profile, resolution)
+			resolution->is_default = (resolution->index == active);
+
 		/* Persist it the way AWCC's Save does: SAVE, then SYNC x3 */
 		rc = alienware_save(device, drv_data);
 		if (rc)
