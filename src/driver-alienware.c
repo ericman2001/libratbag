@@ -1230,7 +1230,10 @@ alienware_clear_slot(struct ratbag_device *device, struct alienware_data *drv_da
 
 /*
  * Re-read the selected slot's settings before a commit: the DPI button
- * changes the active stage behind libratbag's back, and writing the settings
+ * changes the active stage behind libratbag's back (its first press only
+ * shows the current stage on the LED, further presses move to the next
+ * stage; verified on hardware that GET_SETTINGS then returns the new active
+ * stage), and writing the settings
  * as last read would put the mouse back on the old stage (and apply a rate
  * change to it). What the user has changed in the profile and not committed
  * yet is kept; everything else follows the mouse.
