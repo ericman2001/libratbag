@@ -44,6 +44,12 @@
  * is the active stage's rate, and the other stages' rates are written back
  * unchanged.
  *
+ * A settings write applies immediately. To persist it across a power cycle,
+ * AWCC follows it with SAVE (0x60, echoing bytes 4-7 of the STATUS reply:
+ * "00 20 21 01" on the dongle, "00 1f 21 01" wired) and three SYNCs (0x75).
+ * The driver sends the same sequence. Verified on hardware: after this
+ * sequence a changed DPI stage survived turning the mouse off and on.
+ *
  * Only DPI stages, the active stage and the active stage's report rate are
  * supported for now. Button remapping (cmd 0x1a) is understood in part and
  * not exposed yet.
@@ -66,9 +72,19 @@
 #define ALIENWARE_OP_SET		0x40
 #define ALIENWARE_OP_GET		0xc0
 
+#define ALIENWARE_CMD_STATUS		0x00
 #define ALIENWARE_CMD_SET_SETTINGS	0x06
+#define ALIENWARE_CMD_SAVE		0x60
 #define ALIENWARE_CMD_GET_SETTINGS	0x73
 #define ALIENWARE_CMD_SYNC		0x75
+
+/* AWCC sends SYNC this many times after a save */
+#define ALIENWARE_SYNC_COUNT		3
+
+/* Bytes of the STATUS reply payload that SAVE echoes back */
+#define ALIENWARE_STATUS_SAVE_OFFSET	4
+#define ALIENWARE_SAVE_LEN		4
+#define ALIENWARE_STATUS_LEN		0x24
 
 #define ALIENWARE_PID_DONGLE		0x2120
 #define ALIENWARE_PID_WIRED		0x211f
@@ -98,6 +114,9 @@
 static const uint8_t ALIENWARE_GET_SETTINGS_REQ[] = {
 	ALIENWARE_OP_GET, ALIENWARE_CMD_GET_SETTINGS, ALIENWARE_SETTINGS_LEN
 };
+static const uint8_t ALIENWARE_STATUS_REQ[] = {
+	ALIENWARE_OP_GET, ALIENWARE_CMD_STATUS, 0x04, 0x00, 0x18, 0x25, 0x51, 0x32
+};
 static const uint8_t ALIENWARE_SYNC_REQ[] = {
 	ALIENWARE_OP_SET, ALIENWARE_CMD_SYNC, 0x01, 0x00, 0x01
 };
@@ -116,6 +135,8 @@ struct alienware_data {
 	uint8_t settings[ALIENWARE_SETTINGS_BLOCK_LEN];
 	/* the profile rate last read from or written to the device */
 	unsigned int rate_hz;
+	/* STATUS bytes 4-7, sent back with SAVE */
+	uint8_t save_word[ALIENWARE_SAVE_LEN];
 };
 
 static uint8_t alienware_expected_op;
@@ -258,6 +279,7 @@ alienware_set_stage_dpi(struct alienware_data *drv_data, unsigned int stage, uns
 static int
 alienware_read_state(struct ratbag_device *device, struct alienware_data *drv_data)
 {
+	uint8_t status[ALIENWARE_STATUS_LEN];
 	int rc;
 
 	rc = alienware_query(device, ALIENWARE_GET_SETTINGS_REQ,
@@ -265,6 +287,18 @@ alienware_read_state(struct ratbag_device *device, struct alienware_data *drv_da
 			     drv_data->settings, sizeof(drv_data->settings));
 	if (rc)
 		return rc;
+
+	rc = alienware_query(device, ALIENWARE_STATUS_REQ,
+			     ARRAY_LENGTH(ALIENWARE_STATUS_REQ),
+			     status, sizeof(status));
+	if (rc)
+		return rc;
+
+	memcpy(drv_data->save_word, &status[ALIENWARE_STATUS_SAVE_OFFSET],
+	       ALIENWARE_SAVE_LEN);
+	log_debug(device->ratbag, "alienware: save word %02x %02x %02x %02x\n",
+		  drv_data->save_word[0], drv_data->save_word[1],
+		  drv_data->save_word[2], drv_data->save_word[3]);
 
 	if (drv_data->settings[ALIENWARE_SETTINGS_ACTIVE] >= ALIENWARE_NUM_RESOLUTIONS) {
 		log_error(device->ratbag, "alienware: invalid active stage %u\n",
@@ -351,6 +385,34 @@ err:
 	return rc;
 }
 
+/*
+ * Persist the settings just written, as AWCC's Save does:
+ * "40 60 07 <save word>" followed by "40 75 01 00 01" three times.
+ */
+static int
+alienware_save(struct ratbag_device *device, const struct alienware_data *drv_data)
+{
+	uint8_t req[3 + ALIENWARE_SAVE_LEN] = {
+		ALIENWARE_OP_SET, ALIENWARE_CMD_SAVE, 0x07,
+	};
+	int rc;
+
+	memcpy(&req[3], drv_data->save_word, ALIENWARE_SAVE_LEN);
+
+	rc = alienware_query(device, req, sizeof(req), NULL, 0);
+	if (rc)
+		return rc;
+
+	for (int i = 0; i < ALIENWARE_SYNC_COUNT; i++) {
+		rc = alienware_query(device, ALIENWARE_SYNC_REQ,
+				     ARRAY_LENGTH(ALIENWARE_SYNC_REQ), NULL, 0);
+		if (rc)
+			return rc;
+	}
+
+	return 0;
+}
+
 static int
 alienware_commit(struct ratbag_device *device)
 {
@@ -420,9 +482,8 @@ alienware_commit(struct ratbag_device *device)
 		else /* unknown code: don't treat the stale rate as a change next time */
 			drv_data->rate_hz = profile->hz;
 
-		/* AWCC follows every settings write with this */
-		rc = alienware_query(device, ALIENWARE_SYNC_REQ,
-				     ARRAY_LENGTH(ALIENWARE_SYNC_REQ), NULL, 0);
+		/* Persist it the way AWCC's Save does: SAVE, then SYNC x3 */
+		rc = alienware_save(device, drv_data);
 		if (rc)
 			return rc;
 	}
