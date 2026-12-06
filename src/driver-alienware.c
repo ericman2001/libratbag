@@ -35,7 +35,14 @@
  *   byte 3+: payload
  *
  * A set is acknowledged with "40 <cmd> 03 00 ec ac". The device also sends
- * unsolicited reports (e.g. battery status, cmd 0x07), which are skipped.
+ * unsolicited reports, which are skipped while waiting for a reply.
+ *
+ * Once the mouse has applied a settings write, it sends a "settings changed"
+ * notification as a pair of "c0 07 0a" reports: the last payload byte is
+ * 0x47 in the first and 0x00 in the second. It arrives after the write's ack
+ * (seen for DPI and report rate writes, on the dongle and wired), and a SAVE
+ * sent before it may be dropped and not persisted (seen with report rate
+ * changes on the dongle), so the driver waits for the pair before SAVE.
  *
  * The settings block (GET_SETTINGS/SET_SETTINGS) is a reserved byte followed
  * by 0x11 bytes: the active DPI stage, an apply flag, five u16 DPI stages and
@@ -74,9 +81,16 @@
 
 #define ALIENWARE_CMD_STATUS		0x00
 #define ALIENWARE_CMD_SET_SETTINGS	0x06
+#define ALIENWARE_CMD_SETTINGS_CHANGED	0x07	/* notification, see above */
 #define ALIENWARE_CMD_SAVE		0x60
 #define ALIENWARE_CMD_GET_SETTINGS	0x73
 #define ALIENWARE_CMD_SYNC		0x75
+
+/* The "settings changed" notification: last payload byte of the 2nd report */
+#define ALIENWARE_CHANGED_LAST		(3 + 9)
+#define ALIENWARE_CHANGED_DONE		0x00
+/* How many 1 s read timeouts to wait for it */
+#define ALIENWARE_CHANGED_TRIES		3
 
 /* AWCC sends SYNC this many times after a save */
 #define ALIENWARE_SYNC_COUNT		3
@@ -148,6 +162,40 @@ alienware_reply_filter(uint8_t *buf, size_t len)
 	return len >= 3 &&
 	       buf[0] == alienware_expected_op &&
 	       buf[1] == alienware_expected_cmd;
+}
+
+static bool
+alienware_changed_filter(uint8_t *buf, size_t len)
+{
+	return len > ALIENWARE_CHANGED_LAST &&
+	       buf[0] == ALIENWARE_OP_GET &&
+	       buf[1] == ALIENWARE_CMD_SETTINGS_CHANGED &&
+	       buf[ALIENWARE_CHANGED_LAST] == ALIENWARE_CHANGED_DONE;
+}
+
+/*
+ * Wait for the second report of the "settings changed" pair that follows a
+ * settings write. Not finding it is logged but not an error: if the mouse
+ * sent it before the write's ack, it has already been skipped.
+ */
+static void
+alienware_wait_settings_changed(struct ratbag_device *device)
+{
+	uint8_t in[ALIENWARE_REPORT_SIZE + 1] = { 0 };
+	int rc;
+
+	for (int tries = 1; tries <= ALIENWARE_CHANGED_TRIES; tries++) {
+		rc = ratbag_hidraw_read_input_report(device, in, ALIENWARE_REPORT_SIZE,
+						     alienware_changed_filter);
+		if (rc >= 0) {
+			log_debug(device->ratbag, "alienware: settings changed\n");
+			return;
+		}
+		if (rc != -ETIMEDOUT)
+			break;
+	}
+
+	log_debug(device->ratbag, "alienware: no settings changed notification, saving anyway\n");
 }
 
 /*
@@ -471,6 +519,9 @@ alienware_commit(struct ratbag_device *device)
 		rc = alienware_query(device, req, sizeof(req), NULL, 0);
 		if (rc)
 			return rc;
+
+		/* SAVE is dropped if sent before the mouse has applied the write */
+		alienware_wait_settings_changed(device);
 
 		/*
 		 * If the active stage changed, the profile's rate is now that
