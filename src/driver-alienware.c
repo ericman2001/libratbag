@@ -37,8 +37,16 @@
  * A set is acknowledged with "40 <cmd> 03 00 ec ac". The device also sends
  * unsolicited reports (e.g. battery status, cmd 0x07), which are skipped.
  *
- * Only DPI stages, the active stage and the report rate are supported for
- * now. Button remapping (cmd 0x1a) is understood in part and not exposed yet.
+ * The settings block (GET_SETTINGS/SET_SETTINGS) is a reserved byte followed
+ * by 0x11 bytes: the active DPI stage, an apply flag, five u16 DPI stages and
+ * five report rate codes. The report rate is per DPI stage: each stage has
+ * its own rate. libratbag only has one rate per profile, so the profile's rate
+ * is the active stage's rate, and the other stages' rates are written back
+ * unchanged.
+ *
+ * Only DPI stages, the active stage and the active stage's report rate are
+ * supported for now. Button remapping (cmd 0x1a) is understood in part and
+ * not exposed yet.
  */
 
 #include "config.h"
@@ -58,7 +66,6 @@
 #define ALIENWARE_OP_SET		0x40
 #define ALIENWARE_OP_GET		0xc0
 
-#define ALIENWARE_CMD_STATUS		0x00
 #define ALIENWARE_CMD_SET_SETTINGS	0x06
 #define ALIENWARE_CMD_GET_SETTINGS	0x73
 #define ALIENWARE_CMD_SYNC		0x75
@@ -75,20 +82,19 @@
 #define ALIENWARE_DPI_MIN		100
 #define ALIENWARE_DPI_MAX		26000
 
-/* Settings block, as returned by GET_SETTINGS and written by SET_SETTINGS */
+/*
+ * Settings block, as returned by GET_SETTINGS and written by SET_SETTINGS,
+ * starting at byte 3 of the report. The length byte of both requests is
+ * ALIENWARE_SETTINGS_LEN, which does not count the reserved byte at offset 0.
+ */
 #define ALIENWARE_SETTINGS_LEN		0x11
+#define ALIENWARE_SETTINGS_BLOCK_LEN	(1 + ALIENWARE_SETTINGS_LEN)
 #define ALIENWARE_SETTINGS_ACTIVE	1
 #define ALIENWARE_SETTINGS_APPLY	2	/* 0x01 on write, 0x00 on read */
 #define ALIENWARE_SETTINGS_DPI		3	/* 5 x u16 LE, units of 100 dpi */
-#define ALIENWARE_SETTINGS_RATE		16
-
-/* Status block offsets (payload of the STATUS reply) */
-#define ALIENWARE_STATUS_RATE		8
+#define ALIENWARE_SETTINGS_RATES	13	/* 5 x u8 rate code, one per DPI stage */
 
 /* Requests as AWCC sends them */
-static const uint8_t ALIENWARE_STATUS_REQ[] = {
-	ALIENWARE_OP_GET, ALIENWARE_CMD_STATUS, 0x04, 0x00, 0x18, 0x25, 0x51, 0x32
-};
 static const uint8_t ALIENWARE_GET_SETTINGS_REQ[] = {
 	ALIENWARE_OP_GET, ALIENWARE_CMD_GET_SETTINGS, ALIENWARE_SETTINGS_LEN
 };
@@ -99,12 +105,17 @@ static const uint8_t ALIENWARE_SYNC_REQ[] = {
 /* Report rate codes: 0-3 = 1000/500/250/125, 4-6 = 8000/4000/2000 */
 static const unsigned int ALIENWARE_RATES[] = { 1000, 500, 250, 125, 8000, 4000, 2000 };
 
+/*
+ * Rates that can be selected. A stage can store 8000 Hz while on the dongle,
+ * but the mouse only polls at 8000 Hz when wired, so it is not offered there.
+ */
 static const unsigned int ALIENWARE_RATES_DONGLE[] = { 125, 250, 500, 1000, 2000, 4000 };
 static const unsigned int ALIENWARE_RATES_WIRED[] = { 125, 250, 500, 1000, 2000, 4000, 8000 };
 
 struct alienware_data {
-	uint8_t settings[ALIENWARE_SETTINGS_LEN];
-	uint8_t rate_code;
+	uint8_t settings[ALIENWARE_SETTINGS_BLOCK_LEN];
+	/* the profile rate last read from or written to the device */
+	unsigned int rate_hz;
 };
 
 static uint8_t alienware_expected_op;
@@ -170,10 +181,13 @@ alienware_query(struct ratbag_device *device, const uint8_t *req, size_t req_len
 		return 0;
 	}
 
-	if (reply) {
-		memset(reply, 0, reply_len);
-		memcpy(reply, &in[3], min(reply_len, (size_t)in[2]));
-	}
+	/*
+	 * The length byte does not count the reserved byte at the start of the
+	 * payload (e.g. "c0 73 11" is followed by 0x12 bytes of settings), so
+	 * copy what the caller asked for: the report is always 64 bytes.
+	 */
+	if (reply)
+		memcpy(reply, &in[3], reply_len);
 
 	return 0;
 }
@@ -192,6 +206,35 @@ alienware_rate_to_code(unsigned int hz)
 			return (int)i;
 	}
 	return -EINVAL;
+}
+
+static bool
+alienware_rate_supported(const struct ratbag_device *device, unsigned int hz)
+{
+	const unsigned int *rates = ALIENWARE_RATES_DONGLE;
+	size_t nrates = ARRAY_LENGTH(ALIENWARE_RATES_DONGLE);
+
+	if (device->ids.product == ALIENWARE_PID_WIRED) {
+		rates = ALIENWARE_RATES_WIRED;
+		nrates = ARRAY_LENGTH(ALIENWARE_RATES_WIRED);
+	}
+
+	for (size_t i = 0; i < nrates; i++) {
+		if (rates[i] == hz)
+			return true;
+	}
+	return false;
+}
+
+/* Returns 0 if the stage's rate code is unknown */
+static unsigned int
+alienware_get_stage_rate(const struct alienware_data *drv_data, unsigned int stage)
+{
+	uint8_t code = drv_data->settings[ALIENWARE_SETTINGS_RATES + stage];
+
+	if (code >= ARRAY_LENGTH(ALIENWARE_RATES))
+		return 0;
+	return ALIENWARE_RATES[code];
 }
 
 static unsigned int
@@ -215,7 +258,6 @@ alienware_set_stage_dpi(struct alienware_data *drv_data, unsigned int stage, uns
 static int
 alienware_read_state(struct ratbag_device *device, struct alienware_data *drv_data)
 {
-	uint8_t status[ALIENWARE_PAYLOAD_MAX];
 	int rc;
 
 	rc = alienware_query(device, ALIENWARE_GET_SETTINGS_REQ,
@@ -223,14 +265,6 @@ alienware_read_state(struct ratbag_device *device, struct alienware_data *drv_da
 			     drv_data->settings, sizeof(drv_data->settings));
 	if (rc)
 		return rc;
-
-	rc = alienware_query(device, ALIENWARE_STATUS_REQ,
-			     ARRAY_LENGTH(ALIENWARE_STATUS_REQ),
-			     status, sizeof(status));
-	if (rc)
-		return rc;
-
-	drv_data->rate_code = status[ALIENWARE_STATUS_RATE];
 
 	if (drv_data->settings[ALIENWARE_SETTINGS_ACTIVE] >= ALIENWARE_NUM_RESOLUTIONS) {
 		log_error(device->ratbag, "alienware: invalid active stage %u\n",
@@ -290,8 +324,13 @@ alienware_probe(struct ratbag_device *device)
 			ratbag_profile_set_report_rate_list(profile, ALIENWARE_RATES_DONGLE,
 							    ARRAY_LENGTH(ALIENWARE_RATES_DONGLE));
 
-		if (drv_data->rate_code < ARRAY_LENGTH(ALIENWARE_RATES))
-			profile->hz = ALIENWARE_RATES[drv_data->rate_code];
+		/* The profile's rate is the active stage's rate */
+		drv_data->rate_hz = alienware_get_stage_rate(drv_data, active);
+		if (drv_data->rate_hz)
+			profile->hz = drv_data->rate_hz;
+		else
+			log_error(device->ratbag, "alienware: unknown report rate code 0x%02x for stage %u\n",
+				  drv_data->settings[ALIENWARE_SETTINGS_RATES + active], active);
 
 		ratbag_profile_for_each_resolution(profile, resolution) {
 			unsigned int dpi = alienware_get_stage_dpi(drv_data, resolution->index);
@@ -318,20 +357,30 @@ alienware_commit(struct ratbag_device *device)
 	struct alienware_data *drv_data = ratbag_get_drv_data(device);
 	struct ratbag_profile *profile;
 	struct ratbag_resolution *resolution;
-	uint8_t req[3 + ALIENWARE_SETTINGS_LEN];
+	uint8_t req[3 + ALIENWARE_SETTINGS_BLOCK_LEN];
 	uint8_t *settings = &req[3];
-	int code;
+	bool rate_changed;
+	unsigned int active;
+	int code = -EINVAL;
 	int rc;
 
 	ratbag_device_for_each_profile(device, profile) {
 		if (!profile->dirty)
 			continue;
 
-		code = alienware_rate_to_code(profile->hz);
-		if (code < 0) {
-			log_error(device->ratbag, "alienware: unsupported report rate %u\n",
-				  profile->hz);
-			return code;
+		/*
+		 * Only touch a stage's rate if the profile's rate was changed:
+		 * otherwise all five per-stage rates are written back as read,
+		 * including an 8000 Hz stage while on the dongle.
+		 */
+		rate_changed = profile->hz != drv_data->rate_hz;
+		if (rate_changed) {
+			code = alienware_rate_to_code(profile->hz);
+			if (code < 0 || !alienware_rate_supported(device, profile->hz)) {
+				log_error(device->ratbag, "alienware: unsupported report rate %u\n",
+					  profile->hz);
+				return -EINVAL;
+			}
 		}
 
 		ratbag_profile_for_each_resolution(profile, resolution) {
@@ -347,18 +396,29 @@ alienware_commit(struct ratbag_device *device)
 				drv_data->settings[ALIENWARE_SETTINGS_ACTIVE] = resolution->index;
 		}
 
+		active = drv_data->settings[ALIENWARE_SETTINGS_ACTIVE];
+		if (rate_changed)
+			drv_data->settings[ALIENWARE_SETTINGS_RATES + active] = code;
+
 		req[0] = ALIENWARE_OP_SET;
 		req[1] = ALIENWARE_CMD_SET_SETTINGS;
 		req[2] = ALIENWARE_SETTINGS_LEN;
-		memcpy(settings, drv_data->settings, ALIENWARE_SETTINGS_LEN);
+		memcpy(settings, drv_data->settings, ALIENWARE_SETTINGS_BLOCK_LEN);
 		settings[ALIENWARE_SETTINGS_APPLY] = 0x01;
-		settings[ALIENWARE_SETTINGS_RATE] = code;
 
 		rc = alienware_query(device, req, sizeof(req), NULL, 0);
 		if (rc)
 			return rc;
 
-		drv_data->rate_code = code;
+		/*
+		 * If the active stage changed, the profile's rate is now that
+		 * stage's rate.
+		 */
+		drv_data->rate_hz = alienware_get_stage_rate(drv_data, active);
+		if (drv_data->rate_hz)
+			profile->hz = drv_data->rate_hz;
+		else /* unknown code: don't treat the stale rate as a change next time */
+			drv_data->rate_hz = profile->hz;
 
 		/* AWCC follows every settings write with this */
 		rc = alienware_query(device, ALIENWARE_SYNC_REQ,
