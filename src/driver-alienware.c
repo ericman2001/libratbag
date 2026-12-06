@@ -246,6 +246,12 @@ struct alienware_slot {
 	bool in_use;
 	/* the profile's enabled state as the driver last reported it */
 	bool enabled;
+	/*
+	 * A settings write failed (e.g. its ack was lost): the mouse may or
+	 * may not hold the new settings, so the next commit writes them again
+	 * even if they match what was last read.
+	 */
+	bool settings_unknown;
 };
 
 struct alienware_data {
@@ -779,6 +785,8 @@ alienware_read_slot(struct ratbag_device *device, struct alienware_data *drv_dat
 		return -EIO;
 	}
 
+	slot->settings_unknown = false;
+
 	rc = alienware_read_buttons(device, slot, profile);
 	if (rc)
 		return rc;
@@ -1070,6 +1078,13 @@ alienware_write_buttons(struct ratbag_device *device,
 		req[5] = type;
 		req[9] = number;
 
+		/*
+		 * If this fails (e.g. the ack is lost), the mouse may or may
+		 * not have the new action: forget what the button holds, so
+		 * that the next commit writes it whatever it is set to.
+		 */
+		slot->actions[button->index].type = RATBAG_BUTTON_ACTION_TYPE_UNKNOWN;
+
 		rc = alienware_query(device, req, sizeof(req), NULL, 0);
 		if (rc)
 			return rc;
@@ -1098,6 +1113,7 @@ alienware_write_settings(struct ratbag_device *device, const struct alienware_da
 	memcpy(&req[3], settings, ALIENWARE_SETTINGS_BLOCK_LEN);
 	req[3 + ALIENWARE_SETTINGS_APPLY] = 0x01;
 
+	slot->settings_unknown = true;
 	rc = alienware_query(device, req, sizeof(req), NULL, 0);
 	if (rc)
 		return rc;
@@ -1109,7 +1125,13 @@ alienware_write_settings(struct ratbag_device *device, const struct alienware_da
 	slot->settings[ALIENWARE_SETTINGS_APPLY] = 0x00;
 
 	/* Persist it the way AWCC's Save does: SAVE, then SYNC x3 */
-	return alienware_save(device, drv_data);
+	rc = alienware_save(device, drv_data);
+	if (rc)
+		return rc;
+
+	slot->settings_unknown = false;
+
+	return 0;
 }
 
 /*
@@ -1130,7 +1152,8 @@ alienware_write_profile(struct ratbag_device *device, struct alienware_data *drv
 	int dirty_buttons;
 	int rc;
 
-	settings_changed = alienware_build_settings(slot, profile, settings);
+	settings_changed = alienware_build_settings(slot, profile, settings) ||
+			   slot->settings_unknown;
 	alienware_build_types(slot, profile, types);
 
 	if (profile->index > 0 && profile->is_enabled && !slot->enabled &&
@@ -1139,7 +1162,8 @@ alienware_write_profile(struct ratbag_device *device, struct alienware_data *drv
 		log_info(device->ratbag, "alienware: profile %u has factory settings, which the mouse skips: copying profile %u into it\n",
 			 profile->index, active_profile->index);
 		alienware_copy_profile(drv_data, profile, active_profile, settings);
-		settings_changed = memcmp(settings, slot->settings,
+		settings_changed = slot->settings_unknown ||
+				   memcmp(settings, slot->settings,
 					  ALIENWARE_SETTINGS_BLOCK_LEN) != 0;
 	}
 
@@ -1263,6 +1287,9 @@ alienware_refresh_settings(struct ratbag_device *device, struct alienware_slot *
 			  profile->index + 1, settings[ALIENWARE_SETTINGS_ACTIVE]);
 		return -EIO;
 	}
+
+	/* this is what the mouse holds, whatever became of a failed write */
+	slot->settings_unknown = false;
 
 	if (memcmp(settings, slot->settings, sizeof(settings)) == 0)
 		return 0;
