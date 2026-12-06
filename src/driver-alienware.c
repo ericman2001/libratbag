@@ -143,6 +143,12 @@
 /* How many 1 s read timeouts to wait for it */
 #define ALIENWARE_CHANGED_TRIES		3
 
+/*
+ * How many times a request is sent before giving up. Replies get lost now
+ * and then, mostly on the dongle; every request is safe to send twice.
+ */
+#define ALIENWARE_QUERY_TRIES		2
+
 /* AWCC sends SYNC this many times after a save */
 #define ALIENWARE_SYNC_COUNT		3
 
@@ -335,7 +341,7 @@ alienware_drain(struct ratbag_device *device)
  * not always the number of bytes that follow (e.g. "c0 73 11" asks for the
  * 0x11-byte settings block), so requests are passed exactly as AWCC sends
  * them. On success, the reply payload (up to reply_len bytes) is copied to
- * reply if given.
+ * reply if given. A request that gets no reply is sent again.
  */
 static int
 alienware_query(struct ratbag_device *device, const uint8_t *req, size_t req_len,
@@ -354,19 +360,27 @@ alienware_query(struct ratbag_device *device, const uint8_t *req, size_t req_len
 	cmd = req[1];
 	memcpy(&out[1], req, req_len);
 
-	alienware_drain(device);
+	for (int tries = 1; tries <= ALIENWARE_QUERY_TRIES; tries++) {
+		/* this also drops the late reply to an earlier try */
+		alienware_drain(device);
 
-	rc = ratbag_hidraw_output_report(device, out, sizeof(out));
-	if (rc < 0) {
-		log_error(device->ratbag, "alienware: failed to send command 0x%02x: %s\n",
-			  cmd, strerror(-rc));
-		return rc;
+		rc = ratbag_hidraw_output_report(device, out, sizeof(out));
+		if (rc < 0) {
+			log_error(device->ratbag, "alienware: failed to send command 0x%02x: %s\n",
+				  cmd, strerror(-rc));
+			return rc;
+		}
+
+		alienware_expected_op = op;
+		alienware_expected_cmd = cmd;
+		rc = ratbag_hidraw_read_input_report(device, in, ALIENWARE_REPORT_SIZE,
+						     alienware_reply_filter);
+		if (rc != -ETIMEDOUT)
+			break;
+		if (tries < ALIENWARE_QUERY_TRIES)
+			log_debug(device->ratbag, "alienware: no reply to command 0x%02x, sending it again\n",
+				  cmd);
 	}
-
-	alienware_expected_op = op;
-	alienware_expected_cmd = cmd;
-	rc = ratbag_hidraw_read_input_report(device, in, ALIENWARE_REPORT_SIZE,
-					     alienware_reply_filter);
 	if (rc < 0) {
 		log_error(device->ratbag, "alienware: no reply to command 0x%02x: %s\n",
 			  cmd, strerror(-rc));
