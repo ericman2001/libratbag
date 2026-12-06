@@ -2553,9 +2553,15 @@ hidpp20_onboard_profiles_write_end(struct hidpp20_device *device,
 	return 0;
 }
 
+/*
+ * Send up to 16 bytes of data; a shorter last chunk of a sector whose size is
+ * not a multiple of 16 (e.g. 255) is zero-padded. The device only stores the
+ * number of bytes announced by MEMORY_WRITE_START.
+ */
 static int
 hidpp20_onboard_profiles_write_data(struct hidpp20_device *device,
-				    uint8_t *data,
+				    const uint8_t *data,
+				    size_t len,
 				    uint8_t feature_index)
 {
 	int rc;
@@ -2566,7 +2572,7 @@ hidpp20_onboard_profiles_write_data(struct hidpp20_device *device,
 		.msg.address = CMD_ONBOARD_PROFILES_MEMORY_WRITE,
 	};
 
-	memcpy(msg.msg.parameters, data, 16);
+	memcpy(msg.msg.parameters, data, min(len, (size_t)16));
 
 	rc = hidpp20_request_command(device, &msg);
 	if (rc)
@@ -2605,7 +2611,9 @@ hidpp20_onboard_profiles_write_sector(struct hidpp20_device *device,
 		return rc;
 
 	for (transferred = 0; transferred < sector_size; transferred += 16) {
-		rc = hidpp20_onboard_profiles_write_data(device, data, feature_index);
+		rc = hidpp20_onboard_profiles_write_data(device, data,
+							 sector_size - transferred,
+							 feature_index);
 		if (rc)
 			return rc;
 		data += 16;
